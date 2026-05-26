@@ -87,19 +87,17 @@ ArmorTrackerNode::ArmorTrackerNode(const rclcpp::NodeOptions & options)
   s2qyaw_max_ = declare_parameter("ekf.sigma2_q_yaw_max", 10.0);
   s2qyaw_min_ = declare_parameter("ekf.sigma2_q_yaw_min", 5.0);
   s2qr_ = declare_parameter("ekf.sigma2_q_r", 80.0);
-  auto u_q = [this](const Eigen::VectorXd & x_p) {
-    double vx = x_p(1), vy = x_p(3), v_yaw = x_p(7);
-    double dx = pow(pow(vx, 2) + pow(vy, 2), 0.5);
-    double dy = abs(v_yaw);
+  auto u_q = [this](const Eigen::VectorXd &) {
     Eigen::MatrixXd q(9, 9);
-    double x, y;
-    x = exp(-dy) * (s2qxyz_max_ - s2qxyz_min_) + s2qxyz_min_;
-    y = exp(-dx) * (s2qyaw_max_ - s2qyaw_min_) + s2qyaw_min_;
   const double t = (dt_ + lead_time_ > 0.0) ? (dt_ + lead_time_) : 0.0;
-  double r = s2qr_;
-    double q_x_x = pow(t, 4) / 4 * x, q_x_vx = pow(t, 3) / 2 * x, q_vx_vx = pow(t, 2) * x;
-    double q_y_y = pow(t, 4) / 4 * y, q_y_vy = pow(t, 3) / 2 * x, q_vy_vy = pow(t, 2) * y;
-    double q_r = pow(t, 4) / 4 * r;
+    // Constant process noise: s2q values = assumed acceleration variance.
+    // Radius r is a fixed physical property — use negligible process noise.
+    double s2q_xyz = s2qxyz_max_;
+    double s2q_yaw = s2qyaw_max_;
+    double s2q_r = 1e-6;
+    double q_x_x = pow(t, 4) / 4 * s2q_xyz, q_x_vx = pow(t, 3) / 2 * s2q_xyz, q_vx_vx = pow(t, 2) * s2q_xyz;
+    double q_y_y = pow(t, 4) / 4 * s2q_yaw, q_y_vy = pow(t, 3) / 2 * s2q_yaw, q_vy_vy = pow(t, 2) * s2q_yaw;
+    double q_r = pow(t, 4) / 4 * s2q_r;
     // clang-format off
     //    xc      v_xc    yc      v_yc    za      v_za    yaw     v_yaw   r
     q <<  q_x_x,  q_x_vx, 0,      0,      0,      0,      0,      0,      0,
@@ -126,6 +124,8 @@ ArmorTrackerNode::ArmorTrackerNode(const rclcpp::NodeOptions & options)
   // P - error estimate covariance matrix
   Eigen::DiagonalMatrix<double, 9> p0;
   p0.setIdentity();
+  // High confidence in initial r (fixed physical property) — prevents r from drifting
+  p0.diagonal()(8) = 1e-4;
   tracker_->ekf = ExtendedKalmanFilter{f, h, j_f, j_h, u_q, u_r, p0};
 
   // Reset tracker service

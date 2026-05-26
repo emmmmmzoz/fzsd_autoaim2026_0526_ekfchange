@@ -58,10 +58,11 @@ public:
 
 private:
   YoloParams params_;
-  
+
   ov::Core core_;
   ov::CompiledModel compiled_model_;
-  
+  ov::InferRequest infer_request_;
+
   cv::Point2f offset_;
   
   // 38类装甲板属性映射表

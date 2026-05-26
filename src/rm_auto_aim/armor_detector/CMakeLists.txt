@@ -20,7 +20,6 @@ find_package(ament_cmake_auto REQUIRED)
 find_package(OpenCV REQUIRED)
 
 # Find OpenVINO
-set(OpenVINO_DIR "/opt/intel/openvino_2024/runtime/cmake/" CACHE PATH "OpenVINO directory")
 find_package(OpenVINO REQUIRED)
 
 ament_auto_find_build_dependencies()

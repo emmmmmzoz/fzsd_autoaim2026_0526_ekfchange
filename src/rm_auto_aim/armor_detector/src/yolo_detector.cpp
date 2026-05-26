@@ -84,8 +84,10 @@ YoloDetector::YoloDetector(const YoloParams & params) : params_(params)
 
   model = ppp.build();
   compiled_model_ = core_.compile_model(
-    model, params_.device, 
-    ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY));
+    model, params_.device,
+    ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY),
+    ov::inference_num_threads(4));
+  infer_request_ = compiled_model_.create_infer_request();
 }
 
 std::vector<Armor> YoloDetector::detect(const cv::Mat & img)
@@ -106,12 +108,11 @@ std::vector<Armor> YoloDetector::detect(const cv::Mat & img)
     input_img.data);
 
   // 推理
-  auto infer_request = compiled_model_.create_infer_request();
-  infer_request.set_input_tensor(input_tensor);
-  infer_request.infer();
+  infer_request_.set_input_tensor(input_tensor);
+  infer_request_.infer();
 
   // 后处理
-  auto output_tensor = infer_request.get_output_tensor();
+  auto output_tensor = infer_request_.get_output_tensor();
   std::vector<YoloArmor> yolo_armors = postprocess(scale, output_tensor);
 
   // 转换为Armor格式

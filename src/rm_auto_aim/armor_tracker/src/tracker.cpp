@@ -78,6 +78,7 @@ void Tracker::update(const Armors::SharedPtr & armors_msg)
   RCLCPP_DEBUG(rclcpp::get_logger("armor_tracker"), "EKF predict");
 
   bool matched = false;
+  bool armor_jumped = false;
   // Use KF prediction as default target state if no matched armor is found
   target_state = ekf_prediction;
 
@@ -139,9 +140,10 @@ void Tracker::update(const Armors::SharedPtr & armors_msg)
       measurement = Eigen::Vector4d(p.x, p.y, p.z, measured_yaw);
       target_state = ekf.update(measurement);
       RCLCPP_DEBUG(rclcpp::get_logger("armor_tracker"), "EKF update");
-    } else if (same_id_armors_count == 1 && yaw_diff > max_match_yaw_diff_) {
+    } else if (same_id_armors_count == 1 && yaw_diff > max_match_yaw_diff_ && min_position_diff < max_match_distance_) {
       // Matched armor not found, but there is only one armor with the same id
       // and yaw has jumped, take this case as the target is spinning and armor jumped
+      armor_jumped = true;
       handleArmorJump(same_id_armor);
     } else {
       // No matched armor found
@@ -160,17 +162,17 @@ void Tracker::update(const Armors::SharedPtr & armors_msg)
   }
 
   // Prevent radius from spreading
-  if (target_state(8) < 0.12) {
-    target_state(8) = 0.12;
+  if (target_state(8) < 0.08) {
+    target_state(8) = 0.08;
     ekf.setState(target_state);
-  } else if (target_state(8) > 0.4) {
-    target_state(8) = 0.4;
+  } else if (target_state(8) > 0.50) {
+    target_state(8) = 0.50;
     ekf.setState(target_state);
   }
 
   // Tracking state machine
   if (tracker_state == DETECTING) {
-    if (matched) {
+    if (matched || armor_jumped) {
       detect_count_++;
       if (detect_count_ > tracking_thres) {
         detect_count_ = 0;
@@ -181,18 +183,19 @@ void Tracker::update(const Armors::SharedPtr & armors_msg)
       tracker_state = LOST;
     }
   } else if (tracker_state == TRACKING) {
-    if (!matched) {
+    if (!matched && !armor_jumped) {
       tracker_state = TEMP_LOST;
       lost_count_++;
     }
   } else if (tracker_state == TEMP_LOST) {
-    if (!matched) {
+    if (!matched && !armor_jumped) {
       lost_count_++;
       if (lost_count_ > lost_thres) {
         lost_count_ = 0;
         tracker_state = LOST;
       }
     } else {
+      // Either matched or armor_jumped — back to tracking
       tracker_state = TRACKING;
       lost_count_ = 0;
     }
@@ -214,9 +217,9 @@ void Tracker::initEKF(const Armor & a)
   last_yaw_ = 0;
   double yaw = orientationToYaw(a.pose.orientation);
 
-  // Set initial position at 0.2m behind the target
+  // Set initial position at appropriate distance behind the target
   target_state = Eigen::VectorXd::Zero(9);
-  double r = 0.2;
+  double r = (a.type == "large") ? 0.30 : 0.20;
   double xc = xa + r * cos(yaw);
   double yc = ya + r * sin(yaw);
   dz = 0, another_r = r;
@@ -256,13 +259,11 @@ void Tracker::handleArmorJump(const Armor & current_armor)
   Eigen::Vector3d infer_p = getArmorPositionFromState(target_state);
   if ((current_p - infer_p).norm() > max_match_distance_) {
     double r = target_state(8);
-    target_state(0) = p.x + r * cos(yaw);  // xc
-    target_state(1) = 0;                   // vxc
-    target_state(2) = p.y + r * sin(yaw);  // yc
-    target_state(3) = 0;                   // vyc
-    target_state(4) = p.z;                 // za
-    target_state(5) = 0;                   // vza
-    RCLCPP_ERROR(rclcpp::get_logger("armor_tracker"), "Reset State!");
+    // Preserve velocity estimates — armor jump doesn't change robot motion
+    target_state(0) = p.x + r * cos(yaw);  // xc: recompute from new armor
+    target_state(2) = p.y + r * sin(yaw);  // yc: recompute from new armor
+    target_state(4) = p.z;                 // za: set to new armor height
+    RCLCPP_WARN(rclcpp::get_logger("armor_tracker"), "Adjusted state for armor jump (velocities preserved)");
   }
 
   ekf.setState(target_state);

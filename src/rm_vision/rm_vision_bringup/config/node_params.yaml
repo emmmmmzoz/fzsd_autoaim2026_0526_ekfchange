@@ -39,11 +39,11 @@
     max_armor_distance: 10.0
 
     ekf:
-      sigma2_q_xyz_max: 5e-3
-      sigma2_q_xyz_min: 1e-3
+      sigma2_q_xyz_max: 1.0
+      sigma2_q_xyz_min: 0.5
 
-      sigma2_q_yaw_max: 8e-3
-      sigma2_q_yaw_min: 4e-3
+      sigma2_q_yaw_max: 50.0
+      sigma2_q_yaw_min: 25.0
 
       sigma2_q_r: 80.0
       r_xyz_factor: 4e-3
@@ -55,7 +55,7 @@
 
       tracking_thres: 5
       lost_time_thres: 0.2
-      lead_time: 0.01
+      lead_time: 0.03
 
 /vision_attacker:
   ros__parameters:
