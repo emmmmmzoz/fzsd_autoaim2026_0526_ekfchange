@@ -18,20 +18,19 @@ public:
 
   using VecVecFunc = std::function<Eigen::VectorXd(const Eigen::VectorXd &)>;
   using VecMatFunc = std::function<Eigen::MatrixXd(const Eigen::VectorXd &)>;
-  using VoidMatFunc = std::function<Eigen::MatrixXd()>;
 
   explicit ExtendedKalmanFilter(
     const VecVecFunc & f, const VecVecFunc & h, const VecMatFunc & j_f, const VecMatFunc & j_h,
     const VecMatFunc & u_q, const VecMatFunc & u_r, const Eigen::MatrixXd & P0);
 
-  // Set the initial state
+  // Reset the filter state and covariance.
   void setState(const Eigen::VectorXd & x0);
 
-  // Compute a predicted state
-  Eigen::MatrixXd predict();
+  // Compute a predicted state.
+  Eigen::VectorXd predict();
 
-  // Update the estimated state based on measurement
-  Eigen::MatrixXd update(const Eigen::VectorXd & z);
+  // Update the estimated state based on measurement.
+  Eigen::VectorXd update(const Eigen::VectorXd & z);
 
 private:
   // Process nonlinear vector function
@@ -51,6 +50,8 @@ private:
   VecMatFunc update_R;
   Eigen::MatrixXd R;
 
+  // Initial error estimate covariance matrix
+  Eigen::MatrixXd P0;
   // Priori error estimate covariance matrix
   Eigen::MatrixXd P_pri;
   // Posteriori error estimate covariance matrix
