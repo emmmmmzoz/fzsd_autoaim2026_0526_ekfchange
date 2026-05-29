@@ -80,6 +80,10 @@ private:
 
   double orientationToYaw(const geometry_msgs::msg::Quaternion & q);
 
+  double orientationToYawRaw(const geometry_msgs::msg::Quaternion & q) const;
+
+  double continuousYaw(double yaw) const;
+
   Eigen::Vector3d getArmorPositionFromState(const Eigen::VectorXd & x);
 
   double max_match_distance_;
