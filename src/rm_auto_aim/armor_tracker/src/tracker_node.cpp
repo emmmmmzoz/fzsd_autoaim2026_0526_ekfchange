@@ -5,6 +5,7 @@
 #include "armor_tracker/tracker_node.hpp"
 
 // STD
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <vector>
@@ -31,10 +32,12 @@ ArmorTrackerNode::ArmorTrackerNode(const rclcpp::NodeOptions & options)
   // xa = x_armor, xc = x_robot_center
   // state: xc, v_xc, yc, v_yc, za, v_za, yaw, v_yaw, r
   // measurement: xa, ya, za, yaw
-  // f - Process function
+  //
+  // The EKF estimates the current target state only. Aiming lead prediction is applied when
+  // publishing target_msg, not inside the EKF prediction step.
   auto f = [this](const Eigen::VectorXd & x) {
     Eigen::VectorXd x_new = x;
-    const double predict_dt = (dt_ + lead_time_ > 0.0) ? (dt_ + lead_time_) : 0.0;
+    const double predict_dt = std::clamp(dt_, 0.0, 0.1);
     x_new(0) += x(1) * predict_dt;
     x_new(2) += x(3) * predict_dt;
     x_new(4) += x(5) * predict_dt;
@@ -44,17 +47,17 @@ ArmorTrackerNode::ArmorTrackerNode(const rclcpp::NodeOptions & options)
   // J_f - Jacobian of process function
   auto j_f = [this](const Eigen::VectorXd &) {
     Eigen::MatrixXd f(9, 9);
-    const double predict_dt = (dt_ + lead_time_ > 0.0) ? (dt_ + lead_time_) : 0.0;
+    const double predict_dt = std::clamp(dt_, 0.0, 0.1);
     // clang-format off
-    f <<  1,   predict_dt, 0,   0,   0,   0,   0,   0,   0,
-          0,   1,   0,   0,   0,   0,   0,   0,   0,
-          0,   0,   1,   predict_dt, 0,   0,   0,   0,   0, 
-          0,   0,   0,   1,   0,   0,   0,   0,   0,
-          0,   0,   0,   0,   1,   predict_dt, 0,   0,   0,
-          0,   0,   0,   0,   0,   1,   0,   0,   0,
-          0,   0,   0,   0,   0,   0,   1,   predict_dt, 0,
-          0,   0,   0,   0,   0,   0,   0,   1,   0,
-          0,   0,   0,   0,   0,   0,   0,   0,   1;
+    f <<  1,   predict_dt, 0,   0,          0,   0,          0,   0,          0,
+          0,   1,          0,   0,          0,   0,          0,   0,          0,
+          0,   0,          1,   predict_dt, 0,   0,          0,   0,          0,
+          0,   0,          0,   1,          0,   0,          0,   0,          0,
+          0,   0,          0,   0,          1,   predict_dt, 0,   0,          0,
+          0,   0,          0,   0,          0,   1,          0,   0,          0,
+          0,   0,          0,   0,          0,   0,          1,   predict_dt, 0,
+          0,   0,          0,   0,          0,   0,          0,   1,          0,
+          0,   0,          0,   0,          0,   0,          0,   0,          1;
     // clang-format on
     return f;
   };
@@ -81,34 +84,46 @@ ArmorTrackerNode::ArmorTrackerNode(const rclcpp::NodeOptions & options)
     // clang-format on
     return h;
   };
+
   // update_Q - process noise covariance matrix
   s2qxyz_max_ = declare_parameter("ekf.sigma2_q_xyz_max", 0.1);
   s2qxyz_min_ = declare_parameter("ekf.sigma2_q_xyz_min", 0.05);
   s2qyaw_max_ = declare_parameter("ekf.sigma2_q_yaw_max", 10.0);
   s2qyaw_min_ = declare_parameter("ekf.sigma2_q_yaw_min", 5.0);
-  s2qr_ = declare_parameter("ekf.sigma2_q_r", 80.0);
-  auto u_q = [this](const Eigen::VectorXd &) {
+  s2qr_ = declare_parameter("ekf.sigma2_q_r", 1e-6);
+  auto u_q = [this](const Eigen::VectorXd & x) {
     Eigen::MatrixXd q(9, 9);
-  const double t = (dt_ + lead_time_ > 0.0) ? (dt_ + lead_time_) : 0.0;
-    // Constant process noise: s2q values = assumed acceleration variance.
-    // Radius r is a fixed physical property — use negligible process noise.
-    double s2q_xyz = s2qxyz_max_;
-    double s2q_yaw = s2qyaw_max_;
-    double s2q_r = 1e-6;
-    double q_x_x = pow(t, 4) / 4 * s2q_xyz, q_x_vx = pow(t, 3) / 2 * s2q_xyz, q_vx_vx = pow(t, 2) * s2q_xyz;
-    double q_y_y = pow(t, 4) / 4 * s2q_yaw, q_y_vy = pow(t, 3) / 2 * s2q_yaw, q_vy_vy = pow(t, 2) * s2q_yaw;
-    double q_r = pow(t, 4) / 4 * s2q_r;
+    const double t = std::clamp(dt_, 0.0, 0.1);
+
+    // Make process noise larger when target motion is aggressive, and smaller when nearly static.
+    const double linear_speed = std::hypot(x(1), x(3));
+    const double yaw_speed = std::abs(x(7));
+    const double linear_ratio = std::clamp(linear_speed / 3.0, 0.0, 1.0);
+    const double yaw_ratio = std::clamp(yaw_speed / 6.0, 0.0, 1.0);
+    const double s2q_xyz = s2qxyz_min_ + (s2qxyz_max_ - s2qxyz_min_) * linear_ratio;
+    const double s2q_yaw = s2qyaw_min_ + (s2qyaw_max_ - s2qyaw_min_) * yaw_ratio;
+
+    // Radius is a physical size. Keep its random walk very small even if a legacy config sets it high.
+    const double s2q_r = std::clamp(s2qr_, 1e-9, 1e-4);
+
+    const double q_x_x = std::pow(t, 4) / 4.0 * s2q_xyz;
+    const double q_x_vx = std::pow(t, 3) / 2.0 * s2q_xyz;
+    const double q_vx_vx = std::pow(t, 2) * s2q_xyz;
+    const double q_yaw_yaw = std::pow(t, 4) / 4.0 * s2q_yaw;
+    const double q_yaw_vyaw = std::pow(t, 3) / 2.0 * s2q_yaw;
+    const double q_vyaw_vyaw = std::pow(t, 2) * s2q_yaw;
+    const double q_r = t * s2q_r;
     // clang-format off
-    //    xc      v_xc    yc      v_yc    za      v_za    yaw     v_yaw   r
-    q <<  q_x_x,  q_x_vx, 0,      0,      0,      0,      0,      0,      0,
-          q_x_vx, q_vx_vx,0,      0,      0,      0,      0,      0,      0,
-          0,      0,      q_x_x,  q_x_vx, 0,      0,      0,      0,      0,
-          0,      0,      q_x_vx, q_vx_vx,0,      0,      0,      0,      0,
-          0,      0,      0,      0,      q_x_x,  q_x_vx, 0,      0,      0,
-          0,      0,      0,      0,      q_x_vx, q_vx_vx,0,      0,      0,
-          0,      0,      0,      0,      0,      0,      q_y_y,  q_y_vy, 0,
-          0,      0,      0,      0,      0,      0,      q_y_vy, q_vy_vy,0,
-          0,      0,      0,      0,      0,      0,      0,      0,      q_r;
+    //    xc      v_xc    yc      v_yc    za      v_za    yaw         v_yaw       r
+    q <<  q_x_x,  q_x_vx, 0,      0,      0,      0,      0,          0,          0,
+          q_x_vx, q_vx_vx,0,      0,      0,      0,      0,          0,          0,
+          0,      0,      q_x_x,  q_x_vx, 0,      0,      0,          0,          0,
+          0,      0,      q_x_vx, q_vx_vx,0,      0,      0,          0,          0,
+          0,      0,      0,      0,      q_x_x,  q_x_vx, 0,          0,          0,
+          0,      0,      0,      0,      q_x_vx, q_vx_vx,0,          0,          0,
+          0,      0,      0,      0,      0,      0,      q_yaw_yaw, q_yaw_vyaw, 0,
+          0,      0,      0,      0,      0,      0,      q_yaw_vyaw,q_vyaw_vyaw,0,
+          0,      0,      0,      0,      0,      0,      0,          0,          q_r;
     // clang-format on
     return q;
   };
@@ -117,15 +132,17 @@ ArmorTrackerNode::ArmorTrackerNode(const rclcpp::NodeOptions & options)
   r_yaw = declare_parameter("ekf.r_yaw", 0.02);
   auto u_r = [this](const Eigen::VectorXd & z) {
     Eigen::DiagonalMatrix<double, 4> r;
-    double x = r_xyz_factor;
-    r.diagonal() << abs(x * z[0]), abs(x * z[1]), abs(x * z[2]), r_yaw;
+    const double distance = z.head(3).norm();
+    const double pos_var = std::max(1e-4, r_xyz_factor * distance * distance);
+    const double yaw_var = std::max(1e-5, r_yaw);
+    r.diagonal() << pos_var, pos_var, pos_var, yaw_var;
     return r;
   };
   // P - error estimate covariance matrix
   Eigen::DiagonalMatrix<double, 9> p0;
   p0.setIdentity();
-  // High confidence in initial r (fixed physical property) — prevents r from drifting
-  p0.diagonal()(8) = 1e-4;
+  // Lower initial position/yaw variance, higher velocity/yaw-rate variance, strong confidence in r.
+  p0.diagonal() << 0.05, 1.0, 0.05, 1.0, 0.05, 1.0, 0.05, 5.0, 1e-4;
   tracker_->ekf = ExtendedKalmanFilter{f, h, j_f, j_h, u_q, u_r, p0};
 
   // Reset tracker service
@@ -210,7 +227,7 @@ ArmorTrackerNode::ArmorTrackerNode(const rclcpp::NodeOptions & options)
 
 void ArmorTrackerNode::armorsCallback(const auto_aim_interfaces::msg::Armors::SharedPtr armors_msg)
 {
-  // Tranform armor position from image frame to world coordinate
+  // Transform armor position from image frame to world coordinate
   for (auto & armor : armors_msg->armors) {
     geometry_msgs::msg::PoseStamped ps;
     ps.header = armors_msg->header;
@@ -228,7 +245,7 @@ void ArmorTrackerNode::armorsCallback(const auto_aim_interfaces::msg::Armors::Sh
     std::remove_if(
       armors_msg->armors.begin(), armors_msg->armors.end(),
       [this](const auto_aim_interfaces::msg::Armor & armor) {
-        return abs(armor.pose.position.z) > 1.2 ||
+        return std::abs(armor.pose.position.z) > 1.2 ||
                Eigen::Vector2d(armor.pose.position.x, armor.pose.position.y).norm() >
                  max_armor_distance_;
       }),
@@ -245,10 +262,7 @@ void ArmorTrackerNode::armorsCallback(const auto_aim_interfaces::msg::Armors::Sh
   if (tracker_->tracker_state == Tracker::LOST) {
     tracker_->init(armors_msg);
     target_msg.tracking = false;
-  //} else {
-   // dt_ = (time - last_time_).seconds();
-    //tracker_->lost_thres = static_cast<int>(lost_time_thres_ / dt_);
-     } else {
+  } else {
     const double fallback_dt = 1.0 / 60.0;
     if (last_time_.nanoseconds() == 0) {
       dt_ = fallback_dt;
@@ -262,7 +276,6 @@ void ArmorTrackerNode::armorsCallback(const auto_aim_interfaces::msg::Armors::Sh
       }
     }
     tracker_->lost_thres = std::max(1, static_cast<int>(lost_time_thres_ / dt_));
-
 
     tracker_->update(armors_msg);
 
@@ -281,17 +294,18 @@ void ArmorTrackerNode::armorsCallback(const auto_aim_interfaces::msg::Armors::Sh
       tracker_->tracker_state == Tracker::TRACKING ||
       tracker_->tracker_state == Tracker::TEMP_LOST) {
       target_msg.tracking = true;
-      // Fill target message
+      // Fill target message. lead_time_ is applied only here as output prediction.
       const auto & state = tracker_->target_state;
+      const double prediction_time = std::max(lead_time_, 0.0);
       target_msg.id = tracker_->tracked_id;
       target_msg.armors_num = static_cast<int>(tracker_->tracked_armors_num);
-      target_msg.position.x = state(0);
+      target_msg.position.x = state(0) + state(1) * prediction_time;
       target_msg.velocity.x = state(1);
-      target_msg.position.y = state(2);
+      target_msg.position.y = state(2) + state(3) * prediction_time;
       target_msg.velocity.y = state(3);
-      target_msg.position.z = state(4);
+      target_msg.position.z = state(4) + state(5) * prediction_time;
       target_msg.velocity.z = state(5);
-      target_msg.yaw = state(6);
+      target_msg.yaw = state(6) + state(7) * prediction_time;
       target_msg.v_yaw = state(7);
       target_msg.radius_1 = state(8);
       target_msg.radius_2 = tracker_->another_r;
@@ -390,6 +404,6 @@ void ArmorTrackerNode::publishMarkers(const auto_aim_interfaces::msg::Target & t
 #include "rclcpp_components/register_node_macro.hpp"
 
 // Register the component with class_loader.
-// This acts as a sort of entry point, allowing the component to be discoverable when its library
-// is being loaded into a running process.
+// This acts as a sort of entry point, allowing the component to be discoverable when the library
+// is loaded into a running process.
 RCLCPP_COMPONENTS_REGISTER_NODE(rm_auto_aim::ArmorTrackerNode)
