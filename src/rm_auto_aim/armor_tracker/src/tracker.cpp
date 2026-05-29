@@ -14,6 +14,7 @@
 
 // STD
 #include <cfloat>
+#include <cmath>
 #include <memory>
 #include <string>
 
@@ -25,7 +26,11 @@ Tracker::Tracker(double max_match_distance, double max_match_yaw_diff_)
   measurement(Eigen::VectorXd::Zero(4)),
   target_state(Eigen::VectorXd::Zero(9)),
   max_match_distance_(max_match_distance),
-  max_match_yaw_diff_(max_match_yaw_diff_)
+  max_match_yaw_diff_(max_match_yaw_diff_),
+  detect_count_(0),
+  lost_count_(0),
+  change_count_(0),
+  last_yaw_(0.0)
 {
 }
 
@@ -51,6 +56,8 @@ void Tracker::init(const Armors::SharedPtr & armors_msg)
   tracked_id = tracked_armor.number;
   tracker_state = DETECTING;
 
+  detect_count_ = 0;
+  lost_count_ = 0;
   change_count_ = 0;
   change_thres = 20;
 
@@ -65,6 +72,8 @@ void Tracker::initChange(const Armor & armor_msg)
   tracked_id = armor_msg.number;
   tracker_state = DETECTING;
 
+  detect_count_ = 0;
+  lost_count_ = 0;
   change_count_ = 0;
   change_thres = 20;
 
@@ -92,6 +101,7 @@ void Tracker::update(const Armors::SharedPtr & armors_msg)
     double yaw_diff = DBL_MAX;
     int diff_count = 0;
     Armor diff_tracked_armor;
+
     for (const auto & armor : armors_msg->armors) {
       // Only consider armors with the same id
       if (armor.number == tracked_id) {
@@ -104,7 +114,8 @@ void Tracker::update(const Armors::SharedPtr & armors_msg)
         if (position_diff < min_position_diff) {
           // Find the closest armor
           min_position_diff = position_diff;
-          yaw_diff = abs(orientationToYaw(armor.pose.orientation) - ekf_prediction(6));
+          const double measured_yaw = continuousYaw(orientationToYawRaw(armor.pose.orientation));
+          yaw_diff = std::abs(angles::shortest_angular_distance(ekf_prediction(6), measured_yaw));
           tracked_armor = armor;
         }
       } else if (tracker_state == CHANGE_TARGET) {
@@ -140,23 +151,15 @@ void Tracker::update(const Armors::SharedPtr & armors_msg)
       measurement = Eigen::Vector4d(p.x, p.y, p.z, measured_yaw);
       target_state = ekf.update(measurement);
       RCLCPP_DEBUG(rclcpp::get_logger("armor_tracker"), "EKF update");
-    } else if (same_id_armors_count == 1 && yaw_diff > max_match_yaw_diff_ && min_position_diff < max_match_distance_) {
+    } else if (
+      same_id_armors_count == 1 && yaw_diff > max_match_yaw_diff_ &&
+      min_position_diff < max_match_distance_) {
       // Matched armor not found, but there is only one armor with the same id
       // and yaw has jumped, take this case as the target is spinning and armor jumped
       armor_jumped = true;
       handleArmorJump(same_id_armor);
     } else {
       // No matched armor found
-
-      
-      // matched = true;
-      // auto p = tracked_armor.pose.position;
-      // // Update EKF
-      // double measured_yaw = orientationToYaw(tracked_armor.pose.orientation);
-      // measurement = Eigen::Vector4d(p.x, p.y, p.z, measured_yaw);
-      // target_state = ekf.update(measurement);
-      // RCLCPP_DEBUG(rclcpp::get_logger("armor_tracker"), "EKF update");
-      
       RCLCPP_WARN(rclcpp::get_logger("armor_tracker"), "No matched armor found!");
     }
   }
@@ -214,8 +217,8 @@ void Tracker::initEKF(const Armor & a)
   double xa = a.pose.position.x;
   double ya = a.pose.position.y;
   double za = a.pose.position.z;
-  last_yaw_ = 0;
-  double yaw = orientationToYaw(a.pose.orientation);
+  last_yaw_ = orientationToYawRaw(a.pose.orientation);
+  double yaw = last_yaw_;
 
   // Set initial position at appropriate distance behind the target
   target_state = Eigen::VectorXd::Zero(9);
@@ -263,21 +266,32 @@ void Tracker::handleArmorJump(const Armor & current_armor)
     target_state(0) = p.x + r * cos(yaw);  // xc: recompute from new armor
     target_state(2) = p.y + r * sin(yaw);  // yc: recompute from new armor
     target_state(4) = p.z;                 // za: set to new armor height
-    RCLCPP_WARN(rclcpp::get_logger("armor_tracker"), "Adjusted state for armor jump (velocities preserved)");
+    RCLCPP_WARN(
+      rclcpp::get_logger("armor_tracker"), "Adjusted state for armor jump (velocities preserved)");
   }
 
   ekf.setState(target_state);
 }
 
-double Tracker::orientationToYaw(const geometry_msgs::msg::Quaternion & q)
+double Tracker::orientationToYawRaw(const geometry_msgs::msg::Quaternion & q) const
 {
-  // Get armor yaw
+  // Get armor yaw in [-pi, pi]
   tf2::Quaternion tf_q;
   tf2::fromMsg(q, tf_q);
   double roll, pitch, yaw;
   tf2::Matrix3x3(tf_q).getRPY(roll, pitch, yaw);
-  // Make yaw change continuous (-pi~pi to -inf~inf)
-  yaw = last_yaw_ + angles::shortest_angular_distance(last_yaw_, yaw);
+  return yaw;
+}
+
+double Tracker::continuousYaw(double yaw) const
+{
+  return last_yaw_ + angles::shortest_angular_distance(last_yaw_, yaw);
+}
+
+double Tracker::orientationToYaw(const geometry_msgs::msg::Quaternion & q)
+{
+  // Make yaw change continuous (-pi~pi to -inf~inf). Only call this for the accepted armor.
+  double yaw = continuousYaw(orientationToYawRaw(q));
   last_yaw_ = yaw;
   return yaw;
 }
